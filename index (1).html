@@ -1,0 +1,132 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#14202b">
+<title>Deck Inpulse 500</title>
+<style>
+:root{--b:#14202b;--p:#1f303f;--t:#eef3f6;--a:#f2b33d}
+*{box-sizing:border-box}body{margin:0;padding:12px;background:var(--b);color:var(--t);font:16px system-ui,sans-serif}
+button,.f{background:var(--p);color:var(--t);border:2px solid #456;border-radius:8px;padding:10px;font:inherit}
+button.on{background:var(--a);color:#000}.learn{outline:3px dashed var(--a)}
+.decks{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin:12px 0}
+section{background:var(--p);padding:12px;border-radius:12px}
+label{display:block;margin:10px 0}input[type=range]{width:100%;accent-color:var(--a)}input[type=file]{max-width:100%}
+canvas{width:100%;height:80px;background:#0a1219;border-radius:8px}.bpm{font-size:26px;color:var(--a)}
+#log{font-size:14px;min-height:1.5em;color:var(--a)}
+</style>
+<button id="go">Collega il controller</button> <button id="map">Assegna comandi</button> <button id="reset">Ripristina comandi</button>
+<p id="st">Versione 2. Premi “Collega il controller” e consenti l’accesso MIDI.</p><p id="log"></p>
+<div class="decks" id="decks"></div>
+<label>Crossfader (A ↔ B)<input type="range" id="x" min="0" max="1" step="0.001" value="0.5"></label>
+<script>
+const $=s=>document.querySelector(s);let learn=false,target=null,out=null,map={};
+try{map=JSON.parse(localStorage.map||"{}")}catch(e){}
+const DEF={"176-0":"x"};
+[["A",145,150,177],["B",146,151,178]].forEach(([d,b,pad,cc])=>{
+ Object.entries({7:"play",6:"cue",5:"sync",9:"loopin",10:"loopout"}).forEach(([n,a])=>DEF[b+"-"+n]=d+a);
+ for(let i=0;i<4;i++)DEF[pad+"-"+i]=d+"hot"+(i+1);
+ Object.entries({0:"vol",1:"filtro",8:"tempo",9:"jog",10:"jog"}).forEach(([n,a])=>DEF[cc+"-"+n]=d+a)});
+function addDefaults(){const used=new Set(Object.values(map));for(const k in DEF)if(!(k in map)&&(!used.has(DEF[k])||DEF[k].endsWith("jog")))map[k]=DEF[k]}
+addDefaults();
+window.onerror=m=>{$("#st").textContent="Errore: "+m};
+const decks=["A","B"].map(n=>{
+ const s=document.createElement("section");
+ s.innerHTML=`<h2>Deck ${n}</h2><input type="file" accept="audio/*"><p class="bpm">BPM --</p><canvas width="600" height="80"></canvas><p class="pos">0:00 / 0:00</p>
+<input type="range" class="seek" min="0" max="1" step="0.001" value="0">
+<p><button data-id="${n}play">Play / Pausa</button> <button data-id="${n}cue">Cue</button> <button class="f" data-id="${n}jog">Jog</button></p>
+<p><button data-id="${n}sync">Sync</button> <button data-id="${n}voce">Togli voce</button></p>
+<p>${[1,2,4,8].map(i=>`<button data-id="${n}loop${i}">Loop ${i}</button>`).join(" ")} <button data-id="${n}loopin">In</button> <button data-id="${n}loopout">Out</button></p>
+<p>${[1,2,3,4].map(i=>`<button data-id="${n}hot${i}">Hot ${i}</button>`).join(" ")}</p>
+<label>Volume<input type="range" data-id="${n}vol" min="0" max="1" step="0.001" value="0.8"></label>
+<label>Velocità <span class="sp">0.0%</span><input type="range" data-id="${n}tempo" min="0.92" max="1.08" step="0.001" value="1"></label>
+<label>Tonalità <span class="st">0</span> semitoni<input type="range" data-id="${n}tono" min="-6" max="6" step="1" value="0"></label>
+<label>Filtro (bassi ← → alti)<input type="range" data-id="${n}filtro" min="0" max="1" step="0.001" value="0.5"></label>
+<label>Eco<input type="range" data-id="${n}eco" min="0" max="1" step="0.001" value="0"></label>`;
+ $("#decks").append(s);
+ const d={a:new Audio(),s,cue:0,n},q=c=>s.querySelector(c),fmt=t=>Math.floor(t/60)+":"+String(Math.floor(t%60)).padStart(2,"0");
+ q("input[type=file]").onchange=e=>{const f=e.target.files[0];if(f){d.a.src=URL.createObjectURL(f);d.cue=0;d.hot={};d.loop=null;d.in=null;d.novox=false;s.querySelectorAll("button").forEach(b=>b.classList.remove("on"));rate(d);graph(d);analyze(d,f)}};
+ q("canvas").onclick=e=>{if(d.a.duration)d.a.currentTime=e.offsetX/e.target.clientWidth*d.a.duration};
+ d.a.ontimeupdate=()=>{const L=d.a.duration||0;q(".pos").textContent=fmt(d.a.currentTime)+" / "+fmt(L);q(".seek").value=L?d.a.currentTime/L:0;draw(d)};
+ q(".seek").oninput=e=>{if(d.a.duration)d.a.currentTime=e.target.value*d.a.duration};
+ d.a.onplay=d.a.onpause=()=>{q(`[data-id=${n}play]`).classList.toggle("on",!d.a.paused);led(n+"play",!d.a.paused)};
+ return d});
+function ctl(id){return document.querySelector(`[data-id=${id}]`)}
+function rate(d){const v=+ctl(d.n+"tempo").value;d.a.preservesPitch=true;d.a.defaultPlaybackRate=d.a.playbackRate=v;d.s.querySelector(".sp").textContent=((v-1)*100).toFixed(1)+"%";info(d)}
+function mix(){const x=+$("#x").value;decks.forEach((d,i)=>d.a.volume=Math.min(1,ctl(d.n+"vol").value*Math.min(1,2*(i?x:1-x))))}
+function press(id){const d=decks[id[0]=="A"?0:1];if(!d.a.src){$("#st").textContent="Prima carica un brano nel Deck "+d.n+" con il pulsante per scegliere il file.";return}if(ac)ac.resume();
+ const k=id.slice(1);
+ if(k=="voce"){d.novox=!d.novox;ctl(id).classList.toggle("on",d.novox);fx(d);return}
+ if(k=="sync"){const o=decks[id[0]=="A"?1:0];if(d.bpm&&o.bpm){let q=o.bpm*o.a.playbackRate/d.bpm;while(q>1.5)q/=2;while(q<0.67)q*=2;ctl(d.n+"tempo").value=q;rate(d)}return}
+ if(k.startsWith("loop")){const t=d.a.currentTime,off=()=>d.s.querySelectorAll("[data-id*=loop]").forEach(x=>x.classList.remove("on"));
+  if(k=="loopin"){off();d.loop=null;d.in=t;ctl(id).classList.add("on");return}
+  if(k=="loopout"){if(d.loop){d.loop=null;off()}else if(d.in!=null&&t>d.in){d.loop=[d.in,t];d.len=k;ctl(id).classList.add("on")}return}
+  if(d.loop&&d.len==k){d.loop=null;off()}else if(d.bpm){const s=d.loop?d.loop[0]:t;off();d.loop=[s,s+60/d.bpm*k.slice(4)];d.len=k;ctl(id).classList.add("on")}
+  else $("#st").textContent="BPM non ancora disponibili: usa In e Out.";return}
+ if(k.startsWith("hot")){d.hot=d.hot||{};if(k in d.hot)d.a.currentTime=d.hot[k];else{d.hot[k]=d.a.currentTime;ctl(id).classList.add("on")}return}
+ if(k=="play")d.a.paused?d.a.play().catch(err=>$("#st").textContent="Non riesco a riprodurre il brano: "+err.name):d.a.pause();
+ else if(d.a.paused){d.cue=d.a.currentTime}else{d.a.pause();d.a.currentTime=d.cue}}
+setInterval(()=>decks.forEach(d=>{if(d.loop&&d.a.currentTime>=d.loop[1])d.a.currentTime=d.loop[0]}),10);
+document.addEventListener("contextmenu",e=>{const id=e.target.dataset.id;if(id&&id.includes("hot")){e.preventDefault();delete(decks[id[0]=="A"?0:1].hot||{})[id.slice(1)];e.target.classList.remove("on")}});
+function led(id,on){const k=Object.keys(map).find(k=>map[k]==id);if(out&&k){const[s,n]=k.split("-").map(Number);if((s&240)==144)out.send([s,n,on?127:0])}}
+document.addEventListener("click",e=>{const el=e.target.closest("[data-id]")||(e.target.id=="x"?e.target:null);
+ if(learn&&el){e.preventDefault();document.querySelectorAll(".learn").forEach(x=>x.classList.remove("learn"));el.classList.add("learn");target=el.dataset.id||"x";$("#st").textContent="Ora muovi il comando sul controller."}
+ else if(el&&el.tagName=="BUTTON"&&/play|cue|sync|loop|hot|voce/.test(el.dataset.id))press(el.dataset.id)});
+document.addEventListener("input",e=>{const id=e.target.dataset.id;if(id&&id.endsWith("tempo"))rate(decks[id[0]=="A"?0:1]);if(id&&/filtro|eco|tono/.test(id))fx(decks[id[0]=="A"?0:1]);mix()});
+let ac,mod;
+const PS=`registerProcessor("ps",class extends AudioWorkletProcessor{
+ constructor(){super();this.r=1;this.v=false;this.l=0;this.w=0;this.d=0;this.b=[new Float32Array(16384),new Float32Array(16384)];this.port.onmessage=e=>[this.r,this.v]=e.data}
+ process(I,O){const i=I[0],o=O[0],W=3072,M=16383;
+  for(let s=0;s<o[0].length;s++){
+   for(let c=0;c<2;c++){const x=i.length?(i[c]||i[0])[s]:0;this.b[c][this.w]=x;
+    if(this.r==1){o[c][s]=x;continue}let y=0;
+    for(let k=0;k<2;k++){const d=(this.d+k*W/2)%W,p=this.w-d-2+16384,a=Math.floor(p),f=p-a,g=Math.sin(Math.PI*d/W);
+     y+=g*g*(this.b[c][a&M]*(1-f)+this.b[c][(a+1)&M]*f)}o[c][s]=y}
+   if(this.v){const L=o[0][s],R=o[1][s];this.l+=0.02*((L+R)/2-this.l);o[0][s]=o[1][s]=(L-R)/2+this.l}
+   this.d=(this.d+1-this.r+W)%W;this.w=(this.w+1)&M}
+  return true}})`;
+function graph(d){ac=ac||new AudioContext();ac.resume();if(d.lp)return;
+ const src=ac.createMediaElementSource(d.a);d.lp=ac.createBiquadFilter();d.hp=ac.createBiquadFilter();d.hp.type="highpass";
+ d.send=ac.createGain();d.dl=ac.createDelay(2);const fb=ac.createGain();fb.gain.value=0.45;
+ src.connect(d.lp);
+ mod=mod||ac.audioWorklet.addModule(URL.createObjectURL(new Blob([PS],{type:"text/javascript"})));
+ mod.then(()=>{d.ps=new AudioWorkletNode(ac,"ps",{outputChannelCount:[2]});src.disconnect();src.connect(d.ps);d.ps.connect(d.lp);fx(d)})
+ .catch(()=>$("#st").textContent="Il cambio di tonalità non è disponibile: apri l’app da un indirizzo https.");d.lp.connect(d.hp);d.hp.connect(ac.destination);
+ d.hp.connect(d.send);d.send.connect(d.dl);d.dl.connect(fb);fb.connect(d.dl);d.dl.connect(ac.destination);fx(d)}
+function fx(d){const t=+ctl(d.n+"tono").value;d.s.querySelector(".st").textContent=(t>0?"+":"")+t;
+ if(d.ps)d.ps.port.postMessage([Math.pow(2,t/12),d.novox]);if(!d.lp)return;const f=+ctl(d.n+"filtro").value;
+ d.lp.frequency.value=f<0.47?100*Math.pow(200,f/0.47):20000;
+ d.hp.frequency.value=f>0.53?20*Math.pow(300,(f-0.53)/0.47):10;
+ d.send.gain.value=ctl(d.n+"eco").value*0.8;d.dl.delayTime.value=d.bpm?45/(d.bpm*d.a.playbackRate):0.375}
+function info(d){d.s.querySelector(".bpm").textContent="BPM "+(d.bpm?(d.bpm*d.a.playbackRate).toFixed(1):"--");fx(d)}
+async function analyze(d,f){const job=d.job=(d.job||0)+1;d.bpm=0;d.peaks=null;info(d);draw(d);
+ try{const b=await ac.decodeAudioData(await f.arrayBuffer());if(job!=d.job)return;
+  const x=b.getChannelData(0),step=Math.floor(x.length/600);
+  d.peaks=Array.from({length:600},(_,i)=>{let m=0;for(let j=i*step;j<(i+1)*step;j+=16)m=Math.max(m,Math.abs(x[j]));return m});
+  d.bpm=tempoOf(x,b.sampleRate);info(d);draw(d)}catch(e){d.s.querySelector(".bpm").textContent="Analisi non riuscita"}}
+function tempoOf(x,sr){const H=512,N=Math.floor(Math.min(x.length,sr*90)/H),on=new Float32Array(N);let prev=0;
+ for(let i=0;i<N;i++){let e=0;for(let j=i*H;j<(i+1)*H;j++)e+=x[j]*x[j];e=Math.sqrt(e/H);on[i]=Math.max(0,e-prev);prev=e}
+ let best=0,score=0;for(let bpm=70;bpm<=180;bpm+=0.5){const lag=60*sr/H/bpm;let s=0;
+  for(const m of[1,2,4]){const L=lag*m,k=Math.floor(L),q=L-k;let t=0;for(let i=k+1;i<N;i++)t+=on[i]*(on[i-k]*(1-q)+on[i-k-1]*q);s+=t/(N-k)}
+  if(s>score){score=s;best=bpm}}return best}
+function draw(d){const c=d.s.querySelector("canvas"),g=c.getContext("2d");g.clearRect(0,0,600,80);if(!d.peaks)return;
+ const at=d.a.duration?d.a.currentTime/d.a.duration*600:0;
+ d.peaks.forEach((v,i)=>{g.fillStyle=i<at?"#f2b33d":"#6f8ca3";g.fillRect(i,40-v*38,1,v*76+1)});g.fillStyle="#fff";g.fillRect(at,0,2,80)}
+function midi(e){const[s,n,v]=e.data,type=s&240;if(type!=144&&type!=176)return;
+ const k=s+"-"+n;$("#log").textContent=`Ricevuto: stato ${s}, numero ${n}, valore ${v}`;
+ if(learn){if(!target)return;const btn=/play|cue|sync|loop|hot|voce/.test(target);
+  if(btn?!(type==144&&v):type!=176)return;
+  if(!btn&&!target.endsWith("jog")&&n>=32&&n<64)return;
+  for(const o in map)if(map[o]==target)delete map[o];map[k]=target;try{localStorage.map=JSON.stringify(map)}catch(e){}
+  $("#st").textContent="Assegnato. Tocca il prossimo comando oppure “Fine”.";target=null;document.querySelectorAll(".learn").forEach(x=>x.classList.remove("learn"));return}
+ const id=map[k];if(!id)return;
+ if(/play|cue|sync|loop|hot|voce/.test(id)){if(type==144&&v)press(id);return}
+ if(id.endsWith("jog")){const d=decks[id[0]=="A"?0:1];if(d.a.duration)d.a.currentTime=Math.max(0,d.a.currentTime+(v<64?v:v-128)*0.03);return}
+ const el=id=="x"?$("#x"):ctl(id);el.value=+el.min+(v/127)*(el.max-el.min);el.dispatchEvent(new Event("input",{bubbles:true}))}
+$("#go").onclick=async()=>{try{const m=await navigator.requestMIDIAccess();
+ const link=()=>{const ins=[...m.inputs.values()];ins.forEach(i=>i.onmidimessage=midi);out=[...m.outputs.values()].find(o=>/inpulse/i.test(o.name))||null;
+  $("#st").textContent=ins.length?"Collegato: "+ins.map(i=>i.name).join(", "):"Nessun controller trovato. Controlla cavo e hub."};
+ m.onstatechange=link;link()}catch(e){$("#st").textContent="MIDI non disponibile. Apri la pagina in Chrome tramite un indirizzo https e consenti l’accesso."}};
+$("#map").onclick=()=>{learn=!learn;target=null;$("#map").textContent=learn?"Fine":"Assegna comandi";$("#map").classList.toggle("on",learn);
+ document.querySelectorAll(".learn").forEach(x=>x.classList.remove("learn"));$("#st").textContent=learn?"Tocca un comando sullo schermo (anche il crossfader).":"Pronto."};
+$("#reset").onclick=()=>{map={};addDefaults();try{delete localStorage.map}catch(e){}$("#st").textContent="Ripristinati i comandi di base."};
+mix();
+if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js");
+</script></html>
